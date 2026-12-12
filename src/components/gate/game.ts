@@ -6,14 +6,18 @@ import {
   computeLayout,
   proj,
   drawBall,
-  drawGroundShadow,
+  drawFlash,
+  drawFloodShadows,
   drawNet,
+  drawParticle,
   drawPosts,
   drawStatic,
   drawVignette,
   drawZoneHint,
   netDisplacement,
+  standsBand,
   type Bulge,
+  type Particle,
   type Layout,
   type Zone,
 } from './scene'
@@ -36,22 +40,33 @@ import {
   strikerStrike,
   type Pose,
 } from './figures'
+import { MatchSound } from './sfx'
 
 export type Phase = 'aim' | 'play' | 'saved' | 'scored'
 
+export interface PhaseInfo {
+  attempt: number
+  choice?: Zone
+  ballZone?: Zone
+  /** One sentence on what the striker showed before the kick, when it is worth saying. */
+  note?: string
+}
+
 export interface GameEvents {
-  onPhase: (phase: Phase, info: { attempt: number; choice?: Zone; ballZone?: Zone }) => void
+  onPhase: (phase: Phase, info: PhaseInfo) => void
   onExit: () => void
 }
 
 const G = 9.81
-const PAUSE = 0.35
-const RUN = 1.15
+const WHISTLE = 0.02
+const PAUSE = 0.12
+const RUN = 0.94
 const SWING = 0.16
 const CONTACT = PAUSE + RUN + SWING
-const RUN_FROM = { x: 0.95, z: 15.0 }
 const PLANT = { x: 0.3, z: 11.42 }
 const STRIDES = 6
+// How often the run-up tells the truth. Enough to reward reading him, never enough to be sure.
+const HONEST = 0.7
 
 const clamp = (v: number, a = 0, b = 1) => Math.min(b, Math.max(a, v))
 const easeOut = (t: number) => 1 - Math.pow(1 - clamp(t), 3)
@@ -62,6 +77,25 @@ const easeInOut = (t: number) => {
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t
 const rnd = (a: number, b: number) => a + Math.random() * (b - a)
 
+/** What the striker has decided before he steps up, and what his run-up gives away. */
+interface Plan {
+  ballZone: Zone
+  shows: Zone
+  from: { x: number; z: number }
+}
+
+function makePlan(): Plan {
+  const r = Math.random()
+  const ballZone: Zone = r < 0.38 ? -1 : r < 0.62 ? 0 : 1
+  const others = ([-1, 0, 1] as Zone[]).filter((z) => z !== ballZone)
+  const shows = Math.random() < HONEST ? ballZone : others[Math.floor(Math.random() * 2)]
+  // A right-footer opens up to go across his body: he stands wide on the far side of where he'll shoot.
+  const from = shows === 0 ? { x: 0.14, z: 15.7 } : { x: -shows * 1.5, z: 14.7 }
+  return { ballZone, shows, from }
+}
+
+const sideWord = (x: number) => (x > 0 ? 'right' : 'left')
+
 interface Shot {
   choice: Zone
   ballZone: Zone
@@ -70,12 +104,16 @@ interface Shot {
   vx: number
   vy: number
   vz: number
+  /** Sideways acceleration from spin: the curl. */
+  ax: number
   arrive: number
   netHit: number
   diveFrom: Pose
   diveTo: Pose
   landed: Pose | null
   catchBall: boolean
+  /** Fixed when the outcome is announced; longer notes hold the frame longer. */
+  note?: string
 }
 
 interface FreeBall {
@@ -92,8 +130,8 @@ export class PenaltyGame {
   private ctx: CanvasRenderingContext2D
   private L: Layout
   private dpr = 1
+  private stadium = new Image()
   private staticLayer: HTMLCanvasElement
-  private vignetteLayer: HTMLCanvasElement
   private raf = 0
   private last = 0
   private clock = 0
@@ -114,16 +152,24 @@ export class PenaltyGame {
   private panTarget = 0
   private fontFamily = 'sans-serif'
   private destroyed = false
-
+  private plan: Plan = makePlan()
+  private calm = false
+  private particles: Particle[] = []
+  private flashes: { x: number; y: number; r: number; born: number; life: number }[] = []
+  readonly sound = new MatchSound()
   constructor(
     private canvas: HTMLCanvasElement,
     private events: GameEvents,
   ) {
     this.ctx = canvas.getContext('2d', { alpha: false })!
     this.staticLayer = document.createElement('canvas')
-    this.vignetteLayer = document.createElement('canvas')
     this.L = computeLayout(1, 1)
     this.fontFamily = getComputedStyle(canvas).fontFamily || 'sans-serif'
+    this.calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    this.stadium.onload = () => {
+      if (!this.destroyed) this.paintStadium()
+    }
+
     this.last = performance.now()
     this.raf = requestAnimationFrame(this.frame)
   }
@@ -133,26 +179,30 @@ export class PenaltyGame {
   }
 
   resize(W: number, H: number, dpr: number) {
+    if (this.canvas.width && W === this.L.W && H === this.L.H && dpr === this.dpr) return
+    const art = W / H < 0.95 ? '/assets/images/stadium-tall.webp' : '/assets/images/stadium.webp'
+    if (this.stadium.getAttribute('src') !== art) this.stadium.src = art
     this.dpr = dpr
     this.L = computeLayout(W, H)
     // Whole device pixels on both sides, so panning by whole css px stays on the pixel grid.
-    this.overscan = Math.ceil(this.L.f * 0.6)
+    this.overscan = Math.ceil(W * 0.16)
     const M = this.overscan
     const ph = Math.round(H * dpr)
-    for (const c of [this.canvas, this.vignetteLayer]) {
-      c.width = Math.round(W * dpr)
-      c.height = ph
-    }
-    this.staticLayer.width = Math.round((W + 2 * M) * dpr)
+    this.canvas.width = Math.round(W * dpr)
+    this.canvas.height = ph
+    this.staticLayer.width = this.canvas.width + 2 * Math.ceil(M * dpr)
     this.staticLayer.height = ph
-    const paint = (c: HTMLCanvasElement, w: number, fn: (g: CanvasRenderingContext2D) => void) => {
-      const g = c.getContext('2d')!
-      g.setTransform(dpr, 0, 0, dpr, 0, 0)
-      g.clearRect(0, 0, w, H)
-      fn(g)
-    }
-    paint(this.staticLayer, W + 2 * M, (g) => drawStatic(g, { ...this.L, W: W + 2 * M, cx: this.L.cx + M }))
-    paint(this.vignetteLayer, W, (g) => drawVignette(g, this.L))
+    this.paintStadium()
+  }
+
+  private paintStadium() {
+    const { W } = this.L
+    const M = this.overscan
+    const g = this.staticLayer.getContext('2d', { alpha: false })!
+    g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    drawStatic(g, { ...this.L, W: W + 2 * M, cx: this.L.cx + M, pan: 0 }, this.stadium, M)
+    g.translate(M, 0)
+    drawVignette(g, this.L)
   }
 
   setHover(zone: Zone | null) {
@@ -161,18 +211,17 @@ export class PenaltyGame {
 
   choose(zone: Zone) {
     if (this.shot || this.pendingReset >= 0) return
-    const ballZone: Zone =
-      this.misses >= 3 ? zone : (() => {
-        const r = Math.random()
-        return r < 0.38 ? -1 : r < 0.62 ? 0 : 1
-      })()
+    this.sound.wake()
+    const ballZone: Zone = this.misses >= 3 ? zone : this.plan.ballZone
     const save = ballZone === zone
 
     let tx: number
     let ty: number
     let T: number
+    let ax: number
     if (ballZone === 0) {
       tx = rnd(-0.6, 0.6)
+      ax = rnd(-0.8, 0.8)
       if (save) {
         ty = rnd(0.55, 1.85)
         T = 0.64
@@ -185,14 +234,18 @@ export class PenaltyGame {
       tx = ballZone * rnd(1.75, 2.95)
       ty = rnd(0.3, 2.05)
       T = rnd(0.56, 0.64)
+      // curls away from the keeper, toward the corner
+      ax = ballZone * rnd(1.6, 3.6)
     }
-    const vx = tx / T
+    const vx = (tx - 0.5 * ax * T * T) / T
     const vz = -SPOT_Z / T
     const vy = (ty - BALL_R) / T + 0.5 * G * T
     const tk = ((SPOT_Z - KEEPER_Z) / SPOT_Z) * T
-    const kx = vx * tk
-    const ky = BALL_R + vy * tk - 0.5 * G * tk * tk
     const tn = ((SPOT_Z - NET_Z) / SPOT_Z) * T
+    const at = (tau: number) => ({ x: vx * tau + 0.5 * ax * tau * tau, y: BALL_R + vy * tau - 0.5 * G * tau * tau })
+    const k = at(tk)
+    const kx = k.x
+    const ky = k.y
 
     let diveTo: Pose
     let landed: Pose | null = null
@@ -219,6 +272,7 @@ export class PenaltyGame {
       vx,
       vy,
       vz,
+      ax,
       arrive: CONTACT + tk,
       netHit: CONTACT + tn,
       diveFrom: KEEPER_SET,
@@ -232,9 +286,13 @@ export class PenaltyGame {
     this.hover = null
     this.panTarget = 0
     if (!save) {
-      const hx = vx * tn
-      const hy = BALL_R + vy * tn - 0.5 * G * tn * tn
-      const hit = proj({ ...this.L, pan: 0 }, hx, hy, NET_Z - netDisplacement({ x: hx, y: hy, amp: 0.95 }, hx, hy))
+      const h = at(tn)
+      const hit = proj(
+        { ...this.L, pan: 0 },
+        h.x,
+        h.y,
+        NET_Z - netDisplacement({ x: h.x, y: h.y, amp: 0.95 }, h.x, h.y),
+      )
       const r = BALL_R * hit.s
       const edge = Math.max(20, this.L.W * 0.035) + r
       const lo = edge
@@ -245,9 +303,59 @@ export class PenaltyGame {
     this.events.onPhase('play', { attempt: this.attempt, choice: zone })
   }
 
+  /** What to tell the visitor about the striker's run-up once the shot is over. */
+  private noteFor(sh: Shot): string | undefined {
+    const { shows, from } = this.plan
+    if (sh.save) {
+      return shows === sh.ballZone && sh.choice === shows ? 'You read his run-up.' : undefined
+    }
+    if (this.misses >= 3) return undefined
+    if (shows === sh.ballZone) {
+      return sh.ballZone === 0
+        ? 'He ran straight at it and went straight down the middle.'
+        : `He lined up wide on the ${sideWord(from.x)} and went across his body.`
+    }
+    return shows === 0 ? 'He ran straight at it, then picked a corner.' : 'He showed you one side and went the other.'
+  }
+
+  private spray(x: number, y: number, z: number, n: number, power: number, spread: number) {
+    for (let i = 0; i < n; i++) {
+      const grass = Math.random() < 0.75
+      this.particles.push({
+        x: x + rnd(-spread, spread),
+        y: y + rnd(0, 0.05),
+        z: z + rnd(-spread, spread) * 0.5,
+        vx: rnd(-1, 1) * power * 0.6,
+        vy: rnd(0.6, 1.6) * power,
+        vz: rnd(-1, 1) * power * 0.5,
+        life: rnd(0.5, 0.9),
+        max: 0.9,
+        size: rnd(0.018, 0.034),
+        color: grass ? (Math.random() < 0.5 ? '#3f8a52' : '#2f6e40') : '#5a4630',
+      })
+    }
+  }
+
+  private flash(n: number, over: number) {
+    if (this.calm) return
+    const [top, bottom] = standsBand(this.L)
+    const unit = Math.max(1, this.L.f / 1100)
+    for (let i = 0; i < n; i++) {
+      this.flashes.push({
+        x: rnd(-this.overscan, this.L.W + this.overscan),
+        y: rnd(top, bottom),
+        r: rnd(2.5, 6) * unit,
+        born: this.clock + Math.random() * over,
+        life: rnd(0.07, 0.14),
+      })
+    }
+  }
+
   destroy() {
     this.destroyed = true
+    this.stadium.onload = null
     cancelAnimationFrame(this.raf)
+    this.sound.destroy()
   }
 
   private emitOnce(key: string, fn: () => void) {
@@ -261,6 +369,8 @@ export class PenaltyGame {
     this.panTarget = 0
     this.shot = null
     this.free = null
+    this.particles = []
+    this.plan = makePlan()
     this.attempt += 1
     this.emitted.clear()
     this.events.onPhase('aim', { attempt: this.attempt })
@@ -268,7 +378,7 @@ export class PenaltyGame {
 
   private frame = (now: number) => {
     if (this.destroyed) return
-    const dt = Math.min(0.05, (now - this.last) / 1000)
+    const dt = Math.max(0, Math.min(0.08, (now - this.last) / 1000))
     this.last = now
     this.clock += dt
     this.update(dt)
@@ -281,7 +391,7 @@ export class PenaltyGame {
       const target = this.hover !== null && String(this.hover) === k && !this.shot ? 1 : 0
       this.hint[k] += (target - this.hint[k]) * Math.min(1, dt * 10)
     }
-    this.fade += (this.fadeTarget - this.fade) * Math.min(1, dt * 7)
+    this.fade += (this.fadeTarget - this.fade) * Math.min(1, dt * 12)
 
     if (this.pendingReset >= 0 && this.clock >= this.pendingReset) {
       if (this.fade > 0.97) {
@@ -291,9 +401,63 @@ export class PenaltyGame {
       }
     }
 
+    for (const p of this.particles) {
+      p.life -= dt
+      if (p.y > 0) {
+        p.vy -= G * dt
+        p.x += p.vx * dt
+        p.y += p.vy * dt
+        p.z += p.vz * dt
+        if (p.y < 0) p.y = 0
+      }
+    }
+    this.particles = this.particles.filter((p) => p.life > 0)
+    this.flashes = this.flashes.filter((f) => this.clock < f.born + f.life)
+
     const sh = this.shot
     if (!sh) return
     const t = this.clock - this.shotStart
+
+    if (t >= WHISTLE)
+      this.emitOnce('whistle', () => {
+        this.sound.hush()
+        this.sound.whistle()
+      })
+    if (t >= CONTACT)
+      this.emitOnce('kick', () => {
+        this.sound.kick()
+        this.sound.whoosh(sh.T * 1.5)
+        this.spray(0.05, 0.02, SPOT_Z + 0.06, 12, 1.4, 0.08)
+        this.flash(9, 0.7)
+      })
+    const reach = sh.choice === 0 ? sh.arrive - 0.32 : sh.arrive
+    if (sh.choice !== 0 && t >= CONTACT - 0.06)
+      this.emitOnce('push', () => this.spray(sh.choice * 0.25, 0.02, KEEPER_Z, 6, 0.9, 0.12))
+    if (sh.landed && t >= reach + 0.5)
+      this.emitOnce('land', () => {
+        this.spray(sh.landed!.px, 0.02, KEEPER_Z, 16, 1.1, 0.45)
+      })
+    if (sh.save) {
+      if (t >= sh.arrive)
+        this.emitOnce('glove', () => {
+          this.sound.glove(sh.catchBall)
+        })
+      if (t >= sh.arrive + 0.1)
+        this.emitOnce('crowd', () => {
+          this.sound.crowd('save')
+          this.flash(22, 1.4)
+        })
+    } else {
+      if (t >= sh.netHit)
+        this.emitOnce('net', () => {
+          this.sound.net()
+        })
+      if (t >= sh.netHit + 0.08)
+        this.emitOnce('roar', () => {
+          this.sound.crowd('roar')
+          this.flash(30, 1.6)
+        })
+    }
 
     if (!sh.save && t > CONTACT + sh.T * 0.35) {
       this.pan += (this.panTarget - this.pan) * (1 - Math.exp(-dt * 7))
@@ -330,16 +494,35 @@ export class PenaltyGame {
     }
 
     if (sh.save) {
-      if (t >= sh.arrive + 0.32) this.emitOnce('saved', () => this.events.onPhase('saved', { attempt: this.attempt, choice: sh.choice, ballZone: sh.ballZone }))
-      if (t >= sh.arrive + 2.1) this.emitOnce('exit', () => this.events.onExit())
+      if (t >= sh.arrive + 0.32)
+        this.emitOnce('saved', () => {
+          sh.note = this.noteFor(sh)
+          this.events.onPhase('saved', {
+            attempt: this.attempt,
+            choice: sh.choice,
+            ballZone: sh.ballZone,
+            note: sh.note,
+          })
+        })
+      if (t >= sh.arrive + (sh.note ? 1.75 : 1.35))
+        this.emitOnce('exit', () => {
+          this.sound.fadeOut(1.4)
+          this.events.onExit()
+        })
     } else {
       if (t >= sh.netHit + 0.28) {
         this.emitOnce('scored', () => {
+          sh.note = this.noteFor(sh)
           this.misses += 1
-          this.events.onPhase('scored', { attempt: this.attempt, choice: sh.choice, ballZone: sh.ballZone })
+          this.events.onPhase('scored', {
+            attempt: this.attempt,
+            choice: sh.choice,
+            ballZone: sh.ballZone,
+            note: sh.note,
+          })
         })
       }
-      if (t >= sh.netHit + 2.3 && this.pendingReset < 0) {
+      if (t >= sh.netHit + (sh.note ? 1.85 : 1.35) && this.pendingReset < 0) {
         this.emitOnce('reset', () => {
           this.fadeTarget = 1
           this.pendingReset = this.clock
@@ -350,7 +533,7 @@ export class PenaltyGame {
 
   private ballFlight(sh: Shot, tau: number) {
     return {
-      x: sh.vx * tau,
+      x: sh.vx * tau + 0.5 * sh.ax * tau * tau,
       y: BALL_R + sh.vy * tau - 0.5 * G * tau * tau,
       z: SPOT_Z + sh.vz * tau,
       spin: tau * 22,
@@ -373,7 +556,13 @@ export class PenaltyGame {
         const pose = this.keeperPose()
         const g = gloveCenter(pose)
         const low = g[1] < 1.15
-        return { x: g[0], y: g[1] + (low ? 0.02 : 0.07), z: KEEPER_Z + (low ? 0.16 : 0.02), spin: this.free.spin, bulge: null }
+        return {
+          x: g[0],
+          y: g[1] + (low ? 0.02 : 0.07),
+          z: KEEPER_Z + (low ? 0.16 : 0.02),
+          spin: this.free.spin,
+          bulge: null,
+        }
       }
       return { ...this.free, bulge: null }
     }
@@ -402,21 +591,33 @@ export class PenaltyGame {
     }
   }
 
+  /** On his toes on the line: a slow shuffle, a light bounce, gloves loose. */
+  private keeperIdle(c: number): Pose {
+    const bounce = (0.5 + 0.5 * Math.sin(c * Math.PI * 2.8)) * 0.018
+    const arms = Math.sin(c * 1.3) * 0.07
+    const R = KEEPER_READY
+    return {
+      ...R,
+      px: Math.sin(c * 1.15) * 0.07,
+      py: R.py + bounce,
+      la: [R.la[0] + arms, R.la[1]],
+      ra: [R.ra[0] + arms, R.ra[1]],
+    }
+  }
+
   private keeperPose(): Pose {
     const sh = this.shot
     const c = this.clock
-    if (!sh) {
-      const sway = Math.sin(c * 1.15) * 0.06
-      const bob = Math.sin(c * 3.2) * 0.006
-      return { ...KEEPER_READY, px: sway, py: KEEPER_READY.py + bob }
-    }
+    if (!sh) return this.keeperIdle(c)
     const t = c - this.shotStart
     const diveStart = CONTACT - 0.06
     if (t < diveStart) {
-      const u = easeInOut(t / diveStart)
-      const sway = Math.sin(this.shotStart * 1.15) * 0.06 * (1 - u)
-      const p = mixPose(KEEPER_READY, KEEPER_SET, u)
-      return { ...p, px: sway + Math.sin(t * 6) * 0.015 * (1 - u) }
+      const settleFrom = PAUSE + RUN * 0.35
+      const u = easeInOut(clamp((t - settleFrom) / (diveStart - settleFrom)))
+      const p = mixPose(this.keeperIdle(c), KEEPER_SET, u)
+      // the split-step: a small hop that lands just as the striker plants his foot
+      const hop = Math.sin(Math.PI * clamp((t - (CONTACT - 0.36)) / 0.28)) * 0.06
+      return { ...p, py: p.py + hop }
     }
     const reach = sh.choice === 0 ? sh.arrive - 0.32 : sh.arrive
     const start = sh.choice === 0 ? sh.arrive - 0.62 : diveStart
@@ -442,16 +643,17 @@ export class PenaltyGame {
   private strikerState(): { pose: Pose; z: number } {
     const sh = this.shot
     const c = this.clock
-    if (!sh) return { pose: strikerStand(RUN_FROM.x, Math.sin(c * 1.6)), z: RUN_FROM.z }
+    const from = this.plan.from
+    if (!sh) return { pose: strikerStand(from.x, Math.sin(c * 1.6)), z: from.z }
     const t = c - this.shotStart
-    if (t < PAUSE) return { pose: strikerStand(RUN_FROM.x, 0), z: RUN_FROM.z }
+    if (t < PAUSE) return { pose: strikerStand(from.x, 0), z: from.z }
     if (t < PAUSE + RUN) {
       const u = (t - PAUSE) / RUN
       const d = u * u * (3 - 2 * u) * 0.35 + u * 0.65
-      const x = lerp(RUN_FROM.x, PLANT.x, d)
-      const z = lerp(RUN_FROM.z, PLANT.z, d)
+      const x = lerp(from.x, PLANT.x, d)
+      const z = lerp(from.z, PLANT.z, d)
       const run = strikerRun(x, u * STRIDES * Math.PI)
-      const start = strikerStand(RUN_FROM.x, 0)
+      const start = strikerStand(from.x, 0)
       const blendIn = clamp(u / 0.12)
       return { pose: mixPose({ ...start, px: x }, run, blendIn), z }
     }
@@ -470,11 +672,24 @@ export class PenaltyGame {
       return { pose: mixPose(strike, strikerStand(PLANT.x, 0), easeInOut(u) * 0.6), z: PLANT.z }
     }
     const react = sh.save ? strikerDejected(PLANT.x) : strikerCelebrate(PLANT.x)
-    const from = mixPose(strike, strikerStand(PLANT.x, 0), 0.6)
+    const settled = mixPose(strike, strikerStand(PLANT.x, 0), 0.6)
     const u = easeInOut((t - outcomeAt) / 0.45)
     const bounce = sh.save ? 0 : Math.max(0, Math.sin((t - outcomeAt) * 9)) * 0.07 * clamp(1 - (t - outcomeAt) / 1.6)
-    const p = mixPose(from, react, u)
+    const p = mixPose(settled, react, u)
     return { pose: { ...p, py: p.py + bounce }, z: PLANT.z }
+  }
+
+  /** Where the ball was a moment ago, for a hint of motion blur while it is in flight. */
+  private trail(): { x: number; y: number; z: number }[] {
+    const sh = this.shot
+    if (!sh || this.free) return []
+    const tau = this.clock - this.shotStart - CONTACT
+    if (tau <= 0 || (!sh.save && tau >= sh.netHit - CONTACT)) return []
+    const step = 0.012
+    return [3, 2, 1].map((k) => {
+      const p = this.ballFlight(sh, Math.max(0, tau - k * step))
+      return { x: p.x, y: p.y, z: p.z }
+    })
   }
 
   private render() {
@@ -485,32 +700,68 @@ export class PenaltyGame {
     const pan = Math.round(this.pan * dpr) / dpr
     L.pan = pan
     const M = this.overscan
-    ctx.drawImage(this.staticLayer, pan - M, 0, W + 2 * M, H)
+
+    ctx.save()
+    // A native-size crop avoids filtering the entire stadium during the dive.
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    const sx = Math.round((M - pan) * dpr)
+    ctx.drawImage(
+      this.staticLayer,
+      sx,
+      0,
+      this.canvas.width,
+      this.canvas.height,
+      0,
+      0,
+      this.canvas.width,
+      this.canvas.height,
+    )
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+    for (const f of this.flashes) {
+      if (this.clock < f.born) continue
+      drawFlash(ctx, f.x + pan, f.y, f.r, 1 - (this.clock - f.born) / f.life)
+    }
 
     const striker = this.strikerState()
     const keeper = this.keeperPose()
     const ball = this.ballState()
+    const trail = this.trail()
 
-    drawGroundShadow(ctx, L, striker.pose.px, striker.z, 0.42, 0.3)
+    const paintBall = () => {
+      trail.forEach((p, i) => {
+        ctx.globalAlpha = 0.08 + i * 0.07
+        drawBall(ctx, L, p.x, p.y, p.z, ball.spin)
+      })
+      ctx.globalAlpha = 1
+      drawBall(ctx, L, ball.x, ball.y, ball.z, ball.spin)
+    }
+
+    drawFloodShadows(ctx, L, striker.pose.px, striker.z, { width: 0.7, length: 1.5, alpha: 0.5 })
+    for (const p of this.particles) if (p.z > KEEPER_Z + 1) drawParticle(ctx, L, p)
     drawFigure(ctx, L, striker.pose, striker.z, STRIKER_KIT, 'toward', this.fontFamily)
 
-    const shadowA = 0.34 * clamp(1 - (ball.y - BALL_R) / 2.4)
-    drawGroundShadow(ctx, L, ball.x, ball.z, 0.15 + ball.y * 0.05, shadowA)
-    if (ball.z > KEEPER_Z) drawBall(ctx, L, ball.x, ball.y, ball.z, ball.spin)
+    drawFloodShadows(ctx, L, ball.x, ball.z, {
+      width: BALL_R * 2.6,
+      length: 0.28,
+      height: ball.y - BALL_R,
+      alpha: 0.5 * clamp(1 - (ball.y - BALL_R) / 3),
+    })
+    if (ball.z > KEEPER_Z) paintBall()
 
-    const kh = clamp(1 - (keeper.py - 0.9) / 1.4, 0.25, 1)
-    drawGroundShadow(ctx, L, keeper.px, KEEPER_Z, 0.5, 0.34 * kh)
+    const lift = Math.max(0, keeper.py - 0.9)
+    drawFloodShadows(ctx, L, keeper.px, KEEPER_Z, { width: 0.85, length: 1.6, height: lift, alpha: 0.5 })
     drawFigure(ctx, L, keeper, KEEPER_Z, KEEPER_KIT, 'away', this.fontFamily)
+    for (const p of this.particles) if (p.z <= KEEPER_Z + 1) drawParticle(ctx, L, p)
 
     for (const z of [-1, 0, 1] as Zone[]) drawZoneHint(ctx, L, z, this.hint[String(z)])
 
-    if (ball.z <= KEEPER_Z && ball.z > 0) drawBall(ctx, L, ball.x, ball.y, ball.z, ball.spin)
+    if (ball.z <= KEEPER_Z && ball.z > 0) paintBall()
     drawPosts(ctx, L)
-    if (ball.z <= 0) drawBall(ctx, L, ball.x, ball.y, ball.z, ball.spin)
+    if (ball.z <= 0) paintBall()
 
     drawNet(ctx, L, ball.bulge)
-
-    ctx.drawImage(this.vignetteLayer, 0, 0, W, H)
+    ctx.restore()
 
     if (this.fade > 0.002) {
       ctx.fillStyle = `rgba(3,5,10,${this.fade})`

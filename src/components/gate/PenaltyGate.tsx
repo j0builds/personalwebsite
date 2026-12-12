@@ -2,28 +2,35 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { PenaltyGame, type Phase } from './game'
+import { PenaltyGame, type Phase, type PhaseInfo } from './game'
+import { soundPreferred } from './sfx'
 import { computeLayout, zoneRects, type Layout, type Zone } from './scene'
 import { GATE_ATTEMPTS_KEY, GATE_OPEN_EVENT, GATE_STORAGE_KEY } from './constants'
 import { useVisitor } from '@/components/site/visitor'
+import './gate.css'
 
 const ZONES: { zone: Zone; label: string; key: string; aria: string }[] = [
   { zone: -1, label: 'Left', key: '←', aria: 'Dive left' },
-  { zone: 0, label: 'Stay', key: '↑', aria: 'Stay in the middle' },
+  { zone: 0, label: 'Center', key: '↑', aria: 'Stay in the middle' },
   { zone: 1, label: 'Right', key: '→', aria: 'Dive right' },
 ]
 
-const AGAIN_LINES = ['Read him this time.', 'He’s watching you too.', 'Trust the first instinct.', 'One more. Breathe.']
+const AGAIN_LINES = ['Watch where he stands.', 'He’s watching you too.', 'Trust the first read.', 'One more. Breathe.']
 
-function copyFor(phase: Phase, attempt: number, choice?: Zone, ballZone?: Zone, name?: string) {
+function copyFor(phase: Phase, info: PhaseInfo, name?: string) {
+  const { attempt, choice, ballZone, note } = info
   const to = name ? `, ${name}` : ''
-  if (phase === 'saved') return { title: 'Saved.', sub: attempt === 1 ? `First time. Come on in${to}.` : `Come on in${to}.` }
+  if (phase === 'saved') {
+    const lead = note ? `${note} ` : attempt === 1 ? 'First time. ' : ''
+    return { title: 'Saved.', sub: `${lead}Come on in${to}.` }
+  }
   if (phase === 'scored') {
+    if (note) return { title: 'Goal.', sub: note }
     if (ballZone === 0 && choice !== 0) return { title: 'Goal.', sub: 'Chipped down the middle. Cheeky.' }
     if (choice === 0) return { title: 'Goal.', sub: 'He picked a corner.' }
     return { title: 'Goal.', sub: 'He went the other way.' }
   }
-  if (attempt === 1) return { title: 'Pick a side.', sub: 'Guess where he’s putting it.' }
+  if (attempt === 1) return { title: 'Pick a side.', sub: 'Read the striker. Choose where to dive.' }
   return { title: 'Again.', sub: AGAIN_LINES[(attempt - 2) % AGAIN_LINES.length] }
 }
 
@@ -39,14 +46,13 @@ export function PenaltyGate() {
   const [leaving, setLeaving] = useState(false)
   const [layout, setLayout] = useState<Layout | null>(null)
   const [phase, setPhase] = useState<Phase>('aim')
-  const [info, setInfo] = useState<{ attempt: number; choice?: Zone; ballZone?: Zone }>({ attempt: 1 })
+  const [info, setInfo] = useState<PhaseInfo>({ attempt: 1 })
+  const [sound, setSound] = useState(soundPreferred)
   const [hover, setHover] = useState<Zone | null>(null)
-  const [touch, setTouch] = useState(false)
   const firstName = useVisitor()?.guest?.name.split(' ')[0]
 
   useIsoLayoutEffect(() => {
     if (isOpen()) setActive(false)
-    setTouch(window.matchMedia('(hover: none)').matches)
   }, [])
 
   const finish = useCallback(() => {
@@ -77,7 +83,7 @@ export function PenaltyGate() {
       },
       onExit: () => {
         setLeaving(true)
-        window.setTimeout(finish, 950)
+        window.setTimeout(finish, 580)
       },
     })
     gameRef.current = game
@@ -86,7 +92,7 @@ export function PenaltyGate() {
       const W = root.clientWidth
       const H = root.clientHeight
       if (!W || !H) return
-      const dpr = Math.min(window.devicePixelRatio || 1, 3)
+      const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2_250_000 / (W * H)), 8192 / (1.5 * W))
       game.resize(W, H, dpr)
       setLayout(computeLayout(W, H))
     }
@@ -147,6 +153,14 @@ export function PenaltyGate() {
     return () => window.removeEventListener('keydown', onKey)
   }, [active, choose])
 
+  const toggleSound = () => {
+    const next = !sound
+    setSound(next)
+    const s = gameRef.current?.sound
+    s?.setEnabled(next)
+    if (next) s?.wake()
+  }
+
   const setHoverZone = (z: Zone | null) => {
     setHover(z)
     gameRef.current?.setHover(z)
@@ -155,7 +169,7 @@ export function PenaltyGate() {
   if (!active) return null
 
   const rects = layout ? zoneRects(layout) : null
-  const copy = copyFor(phase, info.attempt, info.choice, info.ballZone, firstName)
+  const copy = copyFor(phase, info, firstName)
   const showCopy = phase !== 'play'
   const canChoose = phase === 'aim'
   const columns =
@@ -180,9 +194,8 @@ export function PenaltyGate() {
       className="penalty-gate fixed inset-0 z-[10000] overflow-hidden bg-[#03050a] text-white select-none"
       style={{
         opacity: leaving ? 0 : 1,
-        transform: leaving ? 'scale(1.045)' : 'scale(1)',
-        filter: leaving ? 'blur(6px)' : 'blur(0px)',
-        transition: 'opacity 900ms cubic-bezier(.4,0,.2,1), transform 1100ms cubic-bezier(.2,.7,.2,1), filter 900ms ease',
+
+        transition: 'opacity 550ms ease',
         touchAction: 'none',
       }}
       role="dialog"
@@ -194,48 +207,67 @@ export function PenaltyGate() {
 
       {layout && (
         <>
-          <div
-            className="pointer-events-none absolute inset-x-0 flex h-[96px] flex-col items-center justify-start text-center sm:h-[104px]"
-            style={{ top: Math.round(layout.headY - 48) }}
-          >
-            <p className="font-mono text-[10px] uppercase leading-none tracking-[0.34em] text-white/45 sm:text-[11px]">
-              One save to enter{firstName ? `, ${firstName}` : ''}
-            </p>
-            <div className="relative mt-3 h-[56px] w-full sm:mt-4 sm:h-[64px]" aria-live="polite">
+          <div className="match-hud">
+            <span className="match-brand">
+              <svg
+                viewBox="-20 -20 40 40"
+                width="30"
+                height="30"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                aria-hidden
+              >
+                {Array.from({ length: 18 }, (_, i) => (
+                  <path key={i} transform={'rotate(' + 20 * i + ')'} d="M0 -6V-18" />
+                ))}
+              </svg>
+              Joseph Ayinde
+            </span>
+            <button type="button" onClick={toggleSound} aria-pressed={sound} aria-label="Match sound">
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 18 18"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeWidth="1.7"
+                aria-hidden
+              >
+                <path d="M1 7v4M5 4v10M9 1v16M13 4v10M17 7v4" />
+              </svg>
+              Sound {sound ? 'on' : 'off'}
+            </button>
+          </div>
+          <div className="match-title" style={{ top: layout.headY }}>
+            <span>One save to enter{firstName ? ', ' + firstName : ''}</span>
+            <div aria-live="polite">
               <AnimatePresence mode="wait">
                 {showCopy && (
                   <motion.div
-                    key={`${phase}-${info.attempt}`}
-                    initial={{ opacity: 0, y: 6, filter: 'blur(4px)' }}
-                    animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-                    exit={{ opacity: 0, y: -4, filter: 'blur(4px)' }}
-                    transition={{ duration: 0.38, ease: [0.25, 0.4, 0.25, 1] }}
-                    className="absolute inset-x-0 top-0"
+                    key={phase + info.attempt}
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -3 }}
+                    transition={{ duration: 0.22 }}
                   >
-                    <h1
-                      id="gate-title"
-                      className="text-[26px] font-medium leading-[32px] tracking-[-0.02em] text-white sm:text-[32px] sm:leading-[38px]"
-                    >
-                      {copy.title}
+                    <h1 id="gate-title">
+                      {copy.title === 'Pick a side.' ? (
+                        <>
+                          Pick a <em>side.</em>
+                        </>
+                      ) : (
+                        <em>{copy.title}</em>
+                      )}
                     </h1>
-                    <p id="gate-sub" className="mt-1.5 text-[13px] leading-[18px] text-white/55 sm:text-[14px]">
-                      {copy.sub}
-                    </p>
+                    <p id="gate-sub">{copy.sub}</p>
                   </motion.div>
                 )}
               </AnimatePresence>
             </div>
           </div>
-
-          <div className="pointer-events-none absolute left-0 top-0 flex items-center px-5 sm:px-8" style={{ height: 56 }}>
-            <span className="font-mono text-[13px] tracking-[0.08em] text-white/70">j0</span>
-          </div>
-          <div className="pointer-events-none absolute right-0 top-0 flex items-center px-5 sm:px-8" style={{ height: 56 }}>
-            <span className="font-mono text-[10px] uppercase tracking-[0.24em] text-white/40 tabular-nums sm:text-[11px]">
-              Attempt {String(info.attempt).padStart(2, '0')}
-            </span>
-          </div>
-
+          <div className="match-count">Attempt {String(info.attempt).padStart(2, '0')}</div>
           {columns &&
             ZONES.map(({ zone, aria }, i) => (
               <button
@@ -260,45 +292,13 @@ export function PenaltyGate() {
             ))}
 
           {labelX && (
-            <div
-              className="pointer-events-none absolute inset-x-0"
-              style={{ top: Math.round(layout.labelY), height: 0, opacity: canChoose ? 1 : 0, transition: 'opacity 400ms ease' }}
-              aria-hidden
-            >
-              {ZONES.map(({ zone, label, key }, i) => {
-                const lit = hover === zone
-                return (
-                  <div
-                    key={zone}
-                    className="absolute top-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-2.5"
-                    style={{ left: labelX[i] }}
-                  >
-                    {!touch && (
-                      <span
-                        className="grid h-7 w-7 place-items-center rounded-[7px] border font-mono text-[13px] leading-none transition-colors duration-300"
-                        style={{
-                          borderColor: lit ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.18)',
-                          color: lit ? 'rgba(255,255,255,0.95)' : 'rgba(255,255,255,0.55)',
-                          background: lit ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.02)',
-                        }}
-                      >
-                        {key}
-                      </span>
-                    )}
-                    <span
-                      className="font-mono text-[10px] uppercase leading-none tracking-[0.28em] transition-colors duration-300 sm:text-[11px]"
-                      style={{ color: lit ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.45)', marginRight: '-0.28em' }}
-                    >
-                      {label}
-                    </span>
-                  </div>
-                )
-              })}
-              {touch && (
-                <p className="absolute inset-x-0 top-11 text-center font-mono text-[10px] uppercase tracking-[0.28em] text-white/30">
-                  Tap a side of the goal
-                </p>
-              )}
+            <div aria-hidden className="match-options" style={{ top: layout.labelY, opacity: canChoose ? 1 : 0 }}>
+              {ZONES.map(({ zone, label, key }, i) => (
+                <span key={zone} style={{ left: labelX[i] }} data-lit={hover === zone}>
+                  <b>{key}</b>
+                  {label}
+                </span>
+              ))}
             </div>
           )}
         </>

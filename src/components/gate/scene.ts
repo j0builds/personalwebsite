@@ -42,21 +42,18 @@ const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
 
 export function computeLayout(W: number, H: number): Layout {
   const d0 = -CAM_Z
-  const margin = clamp(W * 0.085, 20, 132)
+  const margin = clamp(W * (W < H ? 0.045 : 0.11), 16, 132)
   const fW = ((W / 2 - margin) * d0) / (GOAL_HALF + POST_W)
-  const topBand = clamp(H * 0.17, 96, 168)
-  const bottomBand = clamp(H * 0.17, 104, 164)
+  const topBand = H * 0.285
+  const bottomBand = H * 0.205
   const crossTop = (GOAL_H + POST_W - CAM_Y) / d0
   const ground = CAM_Y / d0
   const fH = (H - topBand - bottomBand) / (crossTop + ground)
   const f = Math.min(fW, fH)
   const mid = topBand + (H - topBand - bottomBand) / 2
   const hy = mid + (f * (crossTop - ground)) / 2
-  // On tall screens the goal is a band in the middle; keep the copy close to it rather than pinned to the edges.
-  const crossY = hy - f * crossTop
-  const groundY = hy + f * ground
-  const headY = Math.max(topBand / 2 + 8, crossY - f * 0.3 - 76)
-  const labelY = Math.min(H - bottomBand / 2, groundY + f * 0.3 + 64)
+  const headY = Math.min(hy - f * crossTop, H * 0.4) / 2
+  const labelY = Math.min(H - 42, (H + hy + f * ground) / 2)
   return { W, H, f, cx: W / 2, hy, topBand, bottomBand, headY, labelY, pan: 0 }
 }
 
@@ -64,14 +61,6 @@ export function proj(L: Layout, x: number, y: number, z: number): Pt {
   const s = L.f / (z - CAM_Z)
   const s0 = L.f / -CAM_Z
   return { x: L.cx + L.pan + (x - CAM_X) * s + CAM_X * s0, y: L.hy - (y - CAM_Y) * s, s }
-}
-
-/** World x range that covers the screen (plus a margin) at depth z. */
-function spanAt(L: Layout, z: number, pad = 60): [number, number] {
-  const s = L.f / (z - CAM_Z)
-  const s0 = L.f / -CAM_Z
-  const at = (offset: number) => CAM_X + (offset - CAM_X * s0) / s
-  return [at(-L.W / 2 - pad), at(L.W / 2 + pad)]
 }
 
 /** Screen-space rectangles of the three goal thirds, used for hit areas and hover. */
@@ -98,16 +87,6 @@ function mulberry32(seed: number) {
 }
 
 type Ctx = CanvasRenderingContext2D
-
-function groundPoly(ctx: Ctx, L: Layout, pts: [number, number][]) {
-  ctx.beginPath()
-  pts.forEach(([x, z], i) => {
-    const p = proj(L, x, 0, z)
-    if (i === 0) ctx.moveTo(p.x, p.y)
-    else ctx.lineTo(p.x, p.y)
-  })
-  ctx.closePath()
-}
 
 /** Strokes a painted pitch line with true perspective thickness, faded once it falls below a pixel. */
 function pitchLine(ctx: Ctx, L: Layout, pts: [number, number][], width = 0.12) {
@@ -208,154 +187,48 @@ export function drawPosts(ctx: Ctx, L: Layout) {
 }
 
 /** Everything that never moves: sky, stands, pitch, markings, the far goal. */
-export function drawStatic(ctx: Ctx, L: Layout) {
-  const { W, H, hy } = L
-  const rand = mulberry32(7)
+export function drawStatic(ctx: Ctx, L: Layout, stadium: HTMLImageElement, margin: number) {
+  const { W, H } = L
 
-  const standsFront = 114
-  const standsBack = 140
-  const standsTop = 22
-  const roofP = proj(L, 0, standsTop, standsBack)
-
-  const sky = ctx.createLinearGradient(0, 0, 0, roofP.y)
-  sky.addColorStop(0, '#03050a')
-  sky.addColorStop(0.7, '#070b15')
-  sky.addColorStop(1, '#0d1424')
-  ctx.fillStyle = sky
-  ctx.fillRect(0, 0, W, roofP.y + 1)
-
-  for (let i = 0; i < 70; i++) {
-    const x = rand() * W
-    const y = rand() * roofP.y * 0.8
-    ctx.fillStyle = `rgba(220,228,255,${0.08 + rand() * 0.22})`
-    ctx.fillRect(Math.round(x), Math.round(y), 1, 1)
-  }
-
-  // floodlight haze above the roof line
-  const haze = ctx.createLinearGradient(0, roofP.y - L.f * 0.22, 0, roofP.y + 4)
-  haze.addColorStop(0, 'rgba(120,150,210,0)')
-  haze.addColorStop(1, 'rgba(150,175,230,0.16)')
-  ctx.fillStyle = haze
-  ctx.fillRect(0, roofP.y - L.f * 0.22, W, L.f * 0.22 + 4)
-
-  // stands
-  const fb = proj(L, 0, 0, standsFront)
-  const stand = ctx.createLinearGradient(0, roofP.y, 0, fb.y)
-  stand.addColorStop(0, '#0b111d')
-  stand.addColorStop(1, '#141c2b')
-  ctx.fillStyle = stand
-  ctx.fillRect(0, roofP.y, W, fb.y - roofP.y + 1)
-
-  const rows = 36
-  for (let r = 0; r <= rows; r++) {
-    const u = r / rows
-    const z = standsFront + (standsBack - standsFront) * u
-    const y = 1.3 + (standsTop - 2 - 1.3) * u
-    const p = proj(L, 0, y, z)
-    ctx.fillStyle = 'rgba(255,255,255,0.025)'
-    ctx.fillRect(0, Math.round(p.y), W, 1)
-    const [x0, x1] = spanAt(L, z, 10)
-    const fans = Math.floor((x1 - x0) / 0.5)
-    const size = Math.max(1, Math.min(3, 0.2 * p.s))
-    for (let k = 0; k < fans; k++) {
-      if (rand() < 0.12) continue
-      const x = x0 + ((x1 - x0) * (k + rand())) / fans
-      const q = proj(L, x, y + 0.3 + rand() * 0.35, z)
-      const sz = size * (0.65 + rand() * 0.35)
-      const hue = rand()
-      const col =
-        hue < 0.3
-          ? '200,210,228'
-          : hue < 0.5
-            ? '150,168,198'
-            : hue < 0.65
-              ? '214,190,160'
-              : hue < 0.78
-                ? '170,104,88'
-                : hue < 0.9
-                  ? '96,118,160'
-                  : '230,230,232'
-      ctx.fillStyle = `rgba(${col},${0.1 + rand() * 0.24})`
-      ctx.fillRect(q.x, q.y - sz, sz, sz)
+  const horizon = proj(L, 0, 0, 114).y
+  // Keep both floodlights visible. Extend the painting into the camera's pan margin.
+  const width = W - 2 * margin
+  if (stadium.complete && stadium.naturalWidth) {
+    const split = Math.round(stadium.naturalHeight * (stadium.naturalWidth < stadium.naturalHeight ? 0.565 : 0.526))
+    for (const direction of [-1, 0, 1]) {
+      ctx.save()
+      ctx.translate(margin + (direction === 1 ? 2 * width : 0), 0)
+      ctx.scale(direction ? -1 : 1, 1)
+      ctx.drawImage(stadium, 0, 0, stadium.naturalWidth, split, 0, 0, width, horizon + 1)
+      ctx.drawImage(
+        stadium,
+        0,
+        split,
+        stadium.naturalWidth,
+        stadium.naturalHeight - split,
+        0,
+        horizon,
+        width,
+        H - horizon,
+      )
+      ctx.restore()
     }
+  } else {
+    const sky = ctx.createLinearGradient(0, 0, 0, horizon)
+    sky.addColorStop(0, '#122959')
+    sky.addColorStop(1, '#ef9b74')
+    ctx.fillStyle = sky
+    ctx.fillRect(0, 0, W, H)
+    ctx.fillStyle = '#326544'
+    ctx.fillRect(0, horizon, W, H - horizon)
   }
-
-  // roof edge with a row of floodlights
-  ctx.fillStyle = '#05080f'
-  ctx.fillRect(0, roofP.y - Math.max(2, L.f * 0.012), W, Math.max(2, L.f * 0.012))
-  const [lx0, lx1] = spanAt(L, standsBack, 40)
-  for (let x = Math.floor(lx0 / 3.2) * 3.2; x <= lx1; x += 3.2) {
-    const p = proj(L, x, standsTop - 0.2, standsBack)
-    if (p.x < -40 || p.x > W + 40) continue
-    const r = Math.max(6, p.s * 2.4)
-    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r)
-    g.addColorStop(0, 'rgba(255,248,226,0.55)')
-    g.addColorStop(0.2, 'rgba(255,240,210,0.16)')
-    g.addColorStop(1, 'rgba(255,240,210,0)')
-    ctx.fillStyle = g
-    ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2)
-    ctx.fillStyle = '#fffaf0'
-    ctx.fillRect(p.x - 0.75, p.y - 0.75, 1.5, 1.5)
-  }
-
-  // front wall and LED boards
-  const wallTop = proj(L, 0, 1.3, standsFront)
-  ctx.fillStyle = '#080c14'
-  ctx.fillRect(0, wallTop.y, W, fb.y - wallTop.y + 1)
-  const boardZ = standsFront - 4
-  const bt = proj(L, 0, 0.9, boardZ)
-  const bb = proj(L, 0, 0, boardZ)
-  const boardW = 9
-  const [bx0, bx1] = spanAt(L, boardZ, 40)
-  for (let x = Math.floor(bx0 / boardW) * boardW; x < bx1; x += boardW) {
-    const a = proj(L, x + 0.1, 0, boardZ).x
-    const b = proj(L, x + boardW - 0.1, 0, boardZ).x
-    if (b < 0 || a > W) continue
-    const lit = ((Math.round(x / boardW) % 3) + 3) % 3 === 0
-    const g = ctx.createLinearGradient(0, bt.y, 0, bb.y)
-    g.addColorStop(0, lit ? 'rgba(126,222,198,0.55)' : 'rgba(170,190,226,0.24)')
-    g.addColorStop(1, lit ? 'rgba(60,140,124,0.4)' : 'rgba(80,96,130,0.2)')
-    ctx.fillStyle = g
-    ctx.fillRect(a, bt.y, b - a, bb.y - bt.y)
-  }
-
-  // pitch, mowed in 5.25m bands
-  const nearZ = CAM_Z + 0.35
-  const farZ = boardZ - 0.5
-  const bandW = 5.25
-  for (let z0 = Math.floor(nearZ / bandW) * bandW; z0 < farZ; z0 += bandW) {
-    const za = Math.max(z0, nearZ)
-    const zb = Math.min(z0 + bandW, farZ)
-    if (zb <= za) continue
-    const even = Math.round(z0 / bandW) % 2 === 0
-    ctx.fillStyle = even ? '#1d5a36' : '#22663d'
-    const [a0, a1] = spanAt(L, za)
-    const [b0, b1] = spanAt(L, zb)
-    groundPoly(ctx, L, [
-      [a0, za],
-      [a1, za],
-      [b1, zb],
-      [b0, zb],
-    ])
-    ctx.fill()
-  }
-
-  // distance haze toward the horizon
-  const fogTop = bt.y
-  const fogBottom = hy + L.f * 0.1
-  const fog = ctx.createLinearGradient(0, fogTop, 0, fogBottom)
-  fog.addColorStop(0, 'rgba(14,24,34,0.7)')
-  fog.addColorStop(1, 'rgba(14,24,34,0)')
-  ctx.fillStyle = fog
-  ctx.fillRect(0, bb.y, W, fogBottom - bb.y)
-
-  // floodlit pool around the box
-  const spot = proj(L, 0, 0, 8)
-  const pool = ctx.createRadialGradient(spot.x, spot.y, 0, spot.x, spot.y, Math.max(W, H) * 0.7)
-  pool.addColorStop(0, 'rgba(200,255,210,0.07)')
-  pool.addColorStop(1, 'rgba(200,255,210,0)')
-  ctx.fillStyle = pool
-  ctx.fillRect(0, bb.y, W, H - bb.y)
+  const shade = ctx.createLinearGradient(0, 0, 0, H)
+  shade.addColorStop(0, '#06133185')
+  shade.addColorStop(0.34, '#06133100')
+  shade.addColorStop(0.65, '#03192b18')
+  shade.addColorStop(1, '#001823d9')
+  ctx.fillStyle = shade
+  ctx.fillRect(0, 0, W, H)
 
   // markings
   ctx.strokeStyle = '#eef3ef'
@@ -448,7 +321,7 @@ export function drawVignette(ctx: Ctx, L: Layout) {
   const { W, H } = L
   const g = ctx.createRadialGradient(W / 2, H * 0.5, Math.min(W, H) * 0.35, W / 2, H * 0.5, Math.hypot(W, H) * 0.62)
   g.addColorStop(0, 'rgba(0,0,0,0)')
-  g.addColorStop(1, 'rgba(0,0,0,0.55)')
+  g.addColorStop(1, 'rgba(0,0,0,0.32)')
   ctx.fillStyle = g
   ctx.fillRect(0, 0, W, H)
 }
@@ -481,15 +354,14 @@ export function drawNet(ctx: Ctx, L: Layout, bulge: Bulge | null) {
   const disp = (x: number, y: number) => netDisplacement(bulge, x, y)
 
   const line = (pts: [number, number, number][]) => {
-    ctx.beginPath()
     pts.forEach(([x, y, z], i) => {
       const p = proj(L, x, y, z)
       if (i === 0) ctx.moveTo(p.x, p.y)
       else ctx.lineTo(p.x, p.y)
     })
-    ctx.stroke()
   }
 
+  ctx.beginPath()
   // roof and side panels
   ctx.strokeStyle = 'rgba(226,232,240,0.13)'
   for (let i = 0; i <= NET_COLS; i++) {
@@ -518,29 +390,33 @@ export function drawNet(ctx: Ctx, L: Layout, bulge: Bulge | null) {
     }
   }
 
-  // back panel
+  ctx.stroke()
+  // Outside the impact radius the displacement is subpixel. Only subdivide
+  // strands near the ball, and stroke the whole panel in one batch.
+  ctx.beginPath()
   ctx.strokeStyle = 'rgba(232,238,246,0.17)'
-  const steps = bulge ? 40 : 1
-  for (let i = 0; i <= NET_COLS; i++) {
-    const x = -GOAL_HALF + (2 * GOAL_HALF * i) / NET_COLS
-    const pts: [number, number, number][] = []
-    for (let k = 0; k <= steps; k++) {
-      const y = (GOAL_H * k) / steps
-      pts.push([x, y, NET_Z - disp(x, y)])
+  const strand = (fixed: number, vertical: boolean) => {
+    const start = vertical ? 0 : -GOAL_HALF
+    const end = vertical ? GOAL_H : GOAL_HALF
+    const point = (v: number, move = false) => {
+      const x = vertical ? fixed : v,
+        y = vertical ? v : fixed
+      const p = proj(L, x, y, NET_Z - disp(x, y))
+      if (move) ctx.moveTo(p.x, p.y)
+      else ctx.lineTo(p.x, p.y)
     }
-    line(pts)
-  }
-  const hsteps = bulge ? 90 : 1
-  for (let j = 0; j <= NET_ROWS; j++) {
-    const y = (GOAL_H * j) / NET_ROWS
-    const pts: [number, number, number][] = []
-    for (let k = 0; k <= hsteps; k++) {
-      const x = -GOAL_HALF + (2 * GOAL_HALF * k) / hsteps
-      pts.push([x, y, NET_Z - disp(x, y)])
+    point(start, true)
+    if (bulge && Math.abs(fixed - (vertical ? bulge.x : bulge.y)) < 1.5) {
+      const c = vertical ? bulge.y : bulge.x
+      const limit = Math.min(c + 1.5, end)
+      for (let v = Math.max(start, c - 1.5); v < limit; v += 0.085) point(v)
     }
-    line(pts)
+    point(end)
   }
-
+  for (let i = 0; i <= NET_COLS; i++) strand(-GOAL_HALF + (2 * GOAL_HALF * i) / NET_COLS, true)
+  for (let j = 0; j <= NET_ROWS; j++) strand((GOAL_H * j) / NET_ROWS, false)
+  ctx.stroke()
+  ctx.beginPath()
   // ropes along the frame read slightly heavier
   ctx.strokeStyle = 'rgba(232,238,246,0.3)'
   ctx.lineWidth = 1.25
@@ -564,15 +440,25 @@ export function drawNet(ctx: Ctx, L: Layout, bulge: Bulge | null) {
     [GOAL_HALF, 0, NET_Z],
     [GOAL_HALF, 0, 0],
   ])
+  ctx.stroke()
   ctx.restore()
 }
 
 const ICO = (() => {
   const p = (1 + Math.sqrt(5)) / 2
   const v: [number, number, number][] = [
-    [0, 1, p], [0, 1, -p], [0, -1, p], [0, -1, -p],
-    [1, p, 0], [1, -p, 0], [-1, p, 0], [-1, -p, 0],
-    [p, 0, 1], [p, 0, -1], [-p, 0, 1], [-p, 0, -1],
+    [0, 1, p],
+    [0, 1, -p],
+    [0, -1, p],
+    [0, -1, -p],
+    [1, p, 0],
+    [1, -p, 0],
+    [-1, p, 0],
+    [-1, -p, 0],
+    [p, 0, 1],
+    [p, 0, -1],
+    [-p, 0, 1],
+    [-p, 0, -1],
   ]
   return v.map(([a, b, c]) => {
     const l = Math.hypot(a, b, c)
@@ -582,7 +468,7 @@ const ICO = (() => {
 
 export function drawBall(ctx: Ctx, L: Layout, x: number, y: number, z: number, spin: number) {
   const p = proj(L, x, y, z)
-  const r = BALL_R * p.s
+  const r = Math.max(4.8, BALL_R * p.s)
   ctx.save()
   const g = ctx.createRadialGradient(p.x - r * 0.35, p.y - r * 0.4, r * 0.1, p.x, p.y, r)
   g.addColorStop(0, '#ffffff')
@@ -665,4 +551,89 @@ export function drawZoneHint(ctx: Ctx, L: Layout, zone: Zone, strength: number) 
   ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y)
   ctx.fillStyle = `rgba(255,255,255,${0.5 * strength})`
   ctx.fillRect(a.x + 1, b.y - 2, b.x - a.x - 2, 2)
+}
+
+// Four floodlight towers at the corners of the ground, so every player throws four soft shadows.
+const FLOODS: [number, number][] = [
+  [0.62, 0.78],
+  [-0.62, 0.78],
+  [0.7, -0.71],
+  [-0.7, -0.71],
+]
+
+/**
+ * Floodlit shadows: a dark contact patch plus one faint streak per tower. `height` is how far the
+ * object is off the grass; airborne things cast shadows that separate and fade.
+ */
+export function drawFloodShadows(
+  ctx: Ctx,
+  L: Layout,
+  x: number,
+  z: number,
+  opts: { width: number; length: number; height?: number; alpha: number },
+) {
+  const { width, length, height = 0, alpha } = opts
+  if (alpha <= 0.005) return
+  const lift = Math.max(0, height)
+  const fade = 1 / (1 + lift * 0.9)
+  for (const [dx, dz] of FLOODS) {
+    const cx = x + dx * (length * 0.5 + lift * 0.7)
+    const cz = z + dz * (length * 0.5 + lift * 0.7)
+    const c = proj(L, cx, 0, cz)
+    const a = proj(L, cx - dx * length * 0.5, 0, cz - dz * length * 0.5)
+    const b = proj(L, cx + dx * length * 0.5, 0, cz + dz * length * 0.5)
+    const major = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y) / 2)
+    const minor = Math.max(1.5, width * 0.5 * c.s * 0.7)
+    ctx.save()
+    ctx.translate(c.x, c.y)
+    ctx.rotate(Math.atan2(b.y - a.y, b.x - a.x))
+    ctx.scale(1, minor / major)
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, major)
+    g.addColorStop(0, `rgba(0,0,0,${alpha * 0.55 * fade})`)
+    g.addColorStop(0.55, `rgba(0,0,0,${alpha * 0.28 * fade})`)
+    g.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = g
+    ctx.beginPath()
+    ctx.arc(0, 0, major, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+  }
+  drawGroundShadow(ctx, L, x, z, width * 0.5, alpha * fade * fade)
+}
+
+/** Screen-space vertical band of the crowd, used for camera flashes. */
+export function standsBand(L: Layout): [number, number] {
+  const bottom = proj(L, 0, 0, 114).y
+  return [bottom * 0.91, bottom * 0.99]
+}
+
+export function drawFlash(ctx: Ctx, x: number, y: number, r: number, a: number) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+  g.addColorStop(0, `rgba(255,255,255,${a})`)
+  g.addColorStop(0.25, `rgba(230,238,255,${a * 0.45})`)
+  g.addColorStop(1, 'rgba(230,238,255,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(x - r, y - r, r * 2, r * 2)
+}
+
+export interface Particle {
+  x: number
+  y: number
+  z: number
+  vx: number
+  vy: number
+  vz: number
+  life: number
+  max: number
+  size: number
+  color: string
+}
+
+export function drawParticle(ctx: Ctx, L: Layout, p: Particle) {
+  const q = proj(L, p.x, p.y, p.z)
+  const sz = Math.max(1, p.size * q.s)
+  ctx.globalAlpha = Math.min(1, (p.life / p.max) * 2.2)
+  ctx.fillStyle = p.color
+  ctx.fillRect(q.x - sz / 2, q.y - sz / 2, sz, sz)
+  ctx.globalAlpha = 1
 }

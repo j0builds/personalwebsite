@@ -148,11 +148,11 @@ export interface Kit {
 }
 
 export const KEEPER_KIT: Kit = {
-  jersey: '#14805e',
-  jerseyShade: '#0c5a42',
-  trim: '#d8f5e8',
-  shorts: '#0d1117',
-  socks: '#14805e',
+  jersey: '#ed592d',
+  jerseyShade: '#ad3022',
+  trim: '#fff5dd',
+  shorts: '#15233f',
+  socks: '#ed592d',
   sockBand: '#e9f2ee',
   boots: '#101215',
   skin: '#6f4529',
@@ -197,7 +197,17 @@ export function drawFigure(
   const seg = (a: V, b: V, w: number, color: string) => {
     const A = P(a)
     const B = P(b)
-    ctx.strokeStyle = color
+    const dx = B[0] - A[0],
+      dy = B[1] - A[1]
+    const extent = (w * s * 0.5) / (Math.hypot(dx, dy) || 1)
+    const u = Math.abs(dy) * extent,
+      v = -dx * Math.sign(dy || 1) * extent
+    const light = ctx.createLinearGradient(A[0] - u, A[1] - v, A[0] + u, A[1] + v)
+    light.addColorStop(0, '#ffce84')
+    light.addColorStop(0.14, color)
+    light.addColorStop(0.62, color)
+    light.addColorStop(1, '#18203c')
+    ctx.strokeStyle = light
     ctx.lineWidth = w * s
     ctx.beginPath()
     ctx.moveTo(A[0], A[1])
@@ -214,9 +224,12 @@ export function drawFigure(
       seg(hp, kn, 0.15, kit.skin)
       const sockTop = add(kn, sd, 0.06)
       seg(sockTop, an, 0.122, kit.socks)
-      seg(sockTop, add(sockTop, sd, 0.05), 0.124, kit.sockBand)
+      seg(add(sockTop, sd, 0.045), add(sockTop, sd, 0.058), 0.125, kit.sockBand)
+      seg(add(sockTop, sd, 0.082), an, 0.119, kit.socks)
       const toe = add(an, sd, 0.075)
-      seg(an, toe, 0.118, kit.boots)
+      const tip = add(toe, sk.right, i === 0 ? -0.07 : 0.07)
+      seg(an, tip, 0.105, kit.boots)
+      seg(add(toe, sd, 0.028), add(tip, sd, 0.028), 0.025, kit.trim)
     }
   }
 
@@ -238,8 +251,14 @@ export function drawFigure(
         const fd = sk.foreDir[i]
         const g0 = add(sk.wrist[i], fd, 0.01)
         const g1 = add(sk.wrist[i], fd, 0.13)
-        seg(g0, g1, 0.135, kit.gloves)
-        seg(add(sk.wrist[i], fd, -0.005), add(sk.wrist[i], fd, 0.035), 0.12, '#1d2228')
+        seg(g0, g1, 0.122, kit.gloves)
+        const across: V = [-fd[1], fd[0]]
+        for (let k = -1.5; k < 2; k++) {
+          const base = add(g1, across, 0.029 * k)
+          seg(base, add(base, fd, 0.05 - 0.012 * Math.abs(k)), 0.028, kit.gloves)
+        }
+        seg(add(g0, fd, 0.03), add(add(g0, fd, 0.083), across, i === 0 ? 0.085 : -0.085), 0.044, kit.gloves)
+        seg(add(sk.wrist[i], fd, -0.025), add(sk.wrist[i], fd, -0.015), 0.106, '#1d2228')
       } else {
         const cuff = add(sk.elbow[i], sk.foreDir[i], 0.02)
         seg(sk.elbow[i], cuff, 0.1, kit.jersey)
@@ -278,6 +297,17 @@ export function drawFigure(
     ctx.fillStyle = sh
     ctx.fill()
 
+    ctx.save()
+    ctx.clip()
+    for (let i = 0; i < 6; i++) {
+      ctx.strokeStyle = i % 2 ? '#fff8ce25' : '#44132e25'
+      ctx.lineWidth = 0.009
+      ctx.beginPath()
+      ctx.moveTo(-0.22, -0.18 + i * 0.027)
+      ctx.quadraticCurveTo(-0.12, -0.08 + i * 0.017, 0.18, -0.035 + i * 0.01)
+      ctx.stroke()
+    }
+    ctx.restore()
     ctx.strokeStyle = kit.trim
     ctx.lineWidth = 0.018
     ctx.beginPath()
@@ -291,13 +321,24 @@ export function drawFigure(
     ctx.stroke()
 
     if (facing === 'away' && kit.number) {
+      ctx.fillStyle = kit.jerseyShade
+      for (const side of [-1, 1]) {
+        ctx.beginPath()
+        ctx.moveTo(side * 0.19, -0.35)
+        ctx.lineTo(side * 0.1, -0.07)
+        ctx.lineTo(side * 0.17, -0.02)
+        ctx.fill()
+        ctx.fillStyle = kit.trim
+        ctx.fillRect(side * 0.15 - 0.045, -0.508, 0.09, 0.014)
+        ctx.fillStyle = kit.jerseyShade
+      }
       ctx.fillStyle = kit.trim
       ctx.textAlign = 'center'
       ctx.textBaseline = 'alphabetic'
-      ctx.font = `700 0.2px ${fontFamily}`
-      ctx.fillText(kit.number, 0, Y(0.14))
+      ctx.font = `800 0.242px ${fontFamily}`
+      ctx.fillText(kit.number, 0, Y(0.102))
       if (kit.name) {
-        ctx.font = `600 0.052px ${fontFamily}`
+        ctx.font = `700 0.06px ${fontFamily}`
         ctx.fillText(kit.name.split('').join(String.fromCharCode(8202)), 0, Y(0.4))
       }
     }
@@ -329,6 +370,22 @@ export function drawFigure(
       ctx.beginPath()
       ctx.arc(h[0], h[1], r, 0, Math.PI * 2)
       ctx.fill()
+      ctx.save()
+      ctx.translate(...h)
+      ctx.rotate(pose.rot)
+      for (let i = 0; i < 23; i++) {
+        const angle = Math.PI * (0.94 + (1.12 * i) / 22)
+        ctx.beginPath()
+        ctx.arc(
+          Math.cos(angle) * r * 0.93,
+          Math.sin(angle) * r,
+          r * (0.15 + 0.055 * Math.cos(6 * i * i)),
+          0,
+          Math.PI * 2,
+        )
+        ctx.fill()
+      }
+      ctx.restore()
     } else {
       ctx.fillStyle = kit.skin
       ctx.beginPath()
@@ -342,6 +399,10 @@ export function drawFigure(
       ctx.arc(0, 0, r * 1.02, Math.PI * 1.08, Math.PI * 1.92)
       ctx.quadraticCurveTo(0, -r * 0.55, -r * 1.0, -r * 0.25)
       ctx.fill()
+      for (const side of [-1, 1]) {
+        ctx.fillRect(r * side * 0.4 - r * 0.18, -0.06 * r, 0.36 * r, 0.11 * r)
+      }
+      ctx.fillRect(-0.2 * r, 0.51 * r, 0.4 * r, 0.08 * r)
       ctx.restore()
     }
   }

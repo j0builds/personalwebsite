@@ -49,7 +49,7 @@ export const metadata: Metadata = {
 }
 
 // Runs before first paint so a visitor who already made the save never sees the gate flash.
-const gateScript = `try{var s=sessionStorage.getItem('${GATE_STORAGE_KEY}');if(s==='open'||/[?&]gate=open(&|$)/.test(location.search)){document.documentElement.setAttribute('data-gate','open')}}catch(e){}`
+const gateScript = `try{var s=sessionStorage.getItem('${GATE_STORAGE_KEY}');if(!/[?&]gate=play(&|$)/.test(location.search)&&(s==='open'||/[?&]gate=open(&|$)/.test(location.search))){document.documentElement.setAttribute('data-gate','open')}}catch(e){}`
 
 export default function RootLayout({
   children,
