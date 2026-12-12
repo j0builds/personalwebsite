@@ -14,6 +14,7 @@ const inter = Inter({
 const instrument = Instrument_Serif({
   subsets: ['latin'],
   weight: '400',
+  style: ['normal', 'italic'],
   variable: '--font-instrument',
   display: 'swap',
 })
